@@ -12,3 +12,6 @@ venv/
 
 # Excel lock files
 ~$*
+
+runs/
+*.pt
