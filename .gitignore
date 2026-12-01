@@ -10,6 +10,8 @@ venv/
 
 .vscode/
 
+run_colab.ipynb
+
 # Excel lock files
 ~$*
 
