@@ -1,0 +1,236 @@
+"""
+Multi-spectral CNN for classifying natural events in satellite images (SQ2)
+===========================================================================
+Based on train_cnn.py (baseline), modified to combine multiple satellite layers
+(e.g., true + 721 + so2) while keeping the model architecture and training procedure fixed.
+"""
+
+import argparse
+import time
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+# CHANGE 1: Added PIL (Image) to manually open multiple satellite layer images per event.
+from PIL import Image
+import torch
+import torch.nn as nn
+from sklearn.metrics import classification_report, confusion_matrix, f1_score, ConfusionMatrixDisplay
+# CHANGE 2: Added Dataset alongside DataLoader to implement a custom multi-spectral dataset class.
+from torch.utils.data import Dataset, DataLoader
+from torchvision import datasets, transforms
+
+
+# ----------------------------------------------------------------------------- 1. data
+
+# CHANGE 3: Added custom MultiSpectralDataset class.
+# The baseline used standard datasets.ImageFolder (which only loads a single directory).
+# This class loads the matching image for each event across all selected layers (e.g., true, 721, so2)
+# and stacks them along the channel dimension into a single tensor with 6 or 9 channels.
+class MultiSpectralDataset(Dataset):
+    def __init__(self, base_dir: Path, layers: list[str], split: str, img_size: int):
+        self.base_dir = base_dir
+        self.layers = layers
+        self.split = split
+        self.img_size = img_size
+
+        # Use the first layer (e.g., 'true') as the reference index for classes and filenames
+        ref_dir = base_dir / layers[0] / split
+        ref_dataset = datasets.ImageFolder(ref_dir)
+        self.classes = ref_dataset.classes
+        self.samples = ref_dataset.samples
+        self.targets = ref_dataset.targets
+
+        # Same preprocessing as the baseline
+        self.tf = transforms.Compose([
+            transforms.Resize((img_size, img_size)),
+            transforms.ToTensor(),                                   # pixels 0..255 -> 0..1
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),  # 0..1 -> -1..1
+        ])
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        ref_path_str, label = self.samples[idx]
+        ref_path = Path(ref_path_str)
+        class_name = ref_path.parent.name
+        filename = ref_path.name
+
+        tensors = []
+        for layer in self.layers:
+            img_path = self.base_dir / layer / self.split / class_name / filename
+            if img_path.exists():
+                with Image.open(img_path) as img:
+                    img = img.convert("RGB")
+                    tensors.append(self.tf(img))
+            else:
+                # Safety fallback: if a date is missing in e.g. 'so2', pad with zeros
+                tensors.append(torch.zeros(3, self.img_size, self.img_size))
+
+        # Concatenate all layers along the channel dimension (e.g., 3 + 3 + 3 = 9 channels)
+        stacked = torch.cat(tensors, dim=0)
+        return stacked, label
+
+
+# CHANGE 4: Updated make_loaders to pass 'layers' to MultiSpectralDataset
+# instead of calling datasets.ImageFolder directly.
+def make_loaders(base_dir: Path, layers: list[str], img_size: int, batch_size: int):
+    sets = {split: MultiSpectralDataset(base_dir, layers, split, img_size) for split in ["train", "val", "test"]}
+    classes = sets["train"].classes
+    for split, ds in sets.items():
+        if ds.classes != classes:
+            raise SystemExit(f"'{split}' has classes {ds.classes}, but 'train' has {classes}. "
+                             "Every split needs a folder for every class.")
+        counts = np.bincount(ds.targets, minlength=len(classes))
+        print(f"  {split:5s}: {len(ds):5d} images  " +
+              ", ".join(f"{c}={n}" for c, n in zip(classes, counts)))
+    loaders = {split: DataLoader(ds, batch_size=batch_size, shuffle=(split == "train"), num_workers=0)
+               for split, ds in sets.items()}
+    return loaders, classes
+
+
+# ----------------------------------------------------------------------------- 2. model
+
+class SimpleCNN(nn.Module):
+    # CHANGE 5: Added 'in_channels' parameter to __init__.
+    # The baseline hardcoded '3' (for RGB). Now this dynamically accepts 6 (2 layers) or 9 (3 layers).
+    # All subsequent layers (16, 32, 64 filters and the Linear layers) are 100% identical to the baseline.
+    def __init__(self, in_channels: int, n_classes: int, img_size: int = 128):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(in_channels, 16, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+            nn.Conv2d(16, 32, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+        )
+        side = img_size // 8
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(64 * side * side, 128), nn.ReLU(),
+            nn.Linear(128, n_classes),
+        )
+
+    def forward(self, x):
+        return self.classifier(self.features(x))
+
+    def predict_proba(self, x):
+        return torch.sigmoid(self.forward(x))
+
+
+# ----------------------------------------------------------------------------- 3. train / evaluate
+# UNCHANGED COMPARED TO BASELINE
+
+def run_epoch(model, loader, loss_fn, device, n_classes, optimizer=None):
+    training = optimizer is not None
+    model.train(training)
+    total_loss, y_true, y_pred = 0.0, [], []
+    with torch.set_grad_enabled(training):
+        for images, labels in loader:
+            images, labels = images.to(device), labels.to(device)
+            targets = nn.functional.one_hot(labels, n_classes).float()
+            logits = model(images)
+            loss = loss_fn(logits, targets)
+            if training:
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            total_loss += loss.item() * len(images)
+            probs = torch.sigmoid(logits)
+            y_pred += probs.argmax(dim=1).tolist()
+            y_true += labels.tolist()
+    macro_f1 = f1_score(y_true, y_pred, average="macro")
+    return total_loss / len(loader.dataset), macro_f1, y_true, y_pred
+
+
+def save_plots(history, cm, classes, out: Path):
+    fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+    ax[0].plot(history["train_loss"], label="train")
+    ax[0].plot(history["val_loss"], label="validation")
+    ax[0].set(title="Loss", xlabel="epoch")
+    ax[0].legend()
+    ax[1].plot(history["train_f1"], label="train")
+    ax[1].plot(history["val_f1"], label="validation")
+    ax[1].set(title="Macro-F1", xlabel="epoch", ylim=(0, 1))
+    ax[1].legend()
+    fig.tight_layout()
+    fig.savefig(out / "training_curves.png", dpi=120)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(5, 5))
+    ConfusionMatrixDisplay(cm, display_labels=classes).plot(ax=ax, cmap="Blues", colorbar=False)
+    ax.set_title("Confusion matrix (test set)")
+    fig.tight_layout()
+    fig.savefig(out / "confusion_matrix.png", dpi=120)
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser()
+    # CHANGE 6: Replaced '--data' with '--data-root' (pointing to the 'images' parent folder) and added '--layers'
+    # so different layer combinations can be specified via CLI (e.g., --layers true 721 so2).
+    p.add_argument("--data-root", type=Path, default=Path("data/images"))
+    p.add_argument("--layers", nargs="+", default=["true", "721", "so2"])
+    p.add_argument("--epochs", type=int, default=15)
+    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--img-size", type=int, default=128)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--name", default="multispectral_all")
+    a = p.parse_args()
+
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    out = Path("runs") / a.name
+    out.mkdir(parents=True, exist_ok=True)
+
+    # CHANGE 7: Automatically compute input channels (3 channels per layer)
+    # and pass it to SimpleCNN. The remainder of main() is identical to the baseline.
+    in_channels = 3 * len(a.layers)
+    print(f"Device: {device}\nData root: {a.data_root}\nLayers: {a.layers} ({in_channels} channels)")
+
+    loaders, classes = make_loaders(a.data_root, a.layers, a.img_size, a.batch_size)
+    model = SimpleCNN(in_channels, len(classes), a.img_size).to(device)
+    print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters")
+
+    loss_fn = nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
+
+    history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
+    best_f1 = -1.0
+    for epoch in range(1, a.epochs + 1):
+        t0 = time.time()
+        tr_loss, tr_f1, _, _ = run_epoch(model, loaders["train"], loss_fn, device, len(classes), optimizer)
+        va_loss, va_f1, _, _ = run_epoch(model, loaders["val"], loss_fn, device, len(classes))
+        for k, v in zip(history, [tr_loss, va_loss, tr_f1, va_f1]):
+            history[k].append(v)
+
+        marker = ""
+        if va_f1 > best_f1:
+            best_f1 = va_f1
+            torch.save(model.state_dict(), out / "best_model.pt")
+            marker = "  <- best so far, saved"
+        print(f"Epoch {epoch:2d}/{a.epochs}  train loss {tr_loss:.3f}  F1 {tr_f1:.3f} | "
+              f"val loss {va_loss:.3f}  F1 {va_f1:.3f}  ({time.time()-t0:.0f}s){marker}")
+
+    model.load_state_dict(torch.load(out / "best_model.pt", map_location=device))
+    _, test_f1, y_true, y_pred = run_epoch(model, loaders["test"], loss_fn, device, len(classes))
+    report = classification_report(y_true, y_pred, target_names=classes, digits=3)
+    cm = confusion_matrix(y_true, y_pred)
+
+    print(f"\nTest macro-F1: {test_f1:.3f}\n")
+    print(report)
+    print(cm)
+
+    # CHANGE 8: Automatically save the classification report and confusion matrix to metrics.txt.
+    with open(out / "metrics.txt", "w") as f:
+        f.write(f"Layers: {a.layers}\nTest macro-F1: {test_f1:.3f}\n\n{report}\nConfusion matrix:\n{cm}\n")
+    save_plots(history, cm, classes, out)
+    print(f"\nSaved results to {out}/")
+
+
+if __name__ == "__main__":
+    main()
