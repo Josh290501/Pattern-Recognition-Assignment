@@ -10,7 +10,7 @@ Expects the folder layout made by pattern_recognition.py:
     data/images/true/test/<class>/*.jpg
 
 Model: 3 x [convolution -> ReLU -> max-pooling], then 2 fully connected layers.
-       Hidden layers use ReLU; the output head uses a sigmoid (one per class).
+       Hidden layers use ReLU. Output head: softmax (default) or sigmoid (--head sigmoid).
 
 Usage
 -----
@@ -18,6 +18,7 @@ Usage
     python train_cnn.py                                   # true-colour images in data/images/true
     python train_cnn.py --data data_full/images/true      # if you built the dataset in data_full
     python train_cnn.py --epochs 5                        # quick test
+    python train_cnn.py --head sigmoid --name baseline_sigmoid   # old sigmoid version
 
 Output (in runs/<name>/): best_model.pt, metrics.txt, confusion_matrix.png, training_curves.png
 """
@@ -73,13 +74,15 @@ class SimpleCNN(nn.Module):
         conv 3x3 (32 -> 64 filters) + ReLU + maxpool 2x2  -> (64, 16, 16)
     Classifier:
         flatten -> fully connected 128 + ReLU -> fully connected 4 (one score per class)
-    The sigmoid that turns the 4 scores into probabilities is applied in
-    predict_proba() and, during training, inside the loss function (BCEWithLogitsLoss),
-    which is the numerically stable way to combine sigmoid + binary cross-entropy.
+    The model outputs raw scores; predict_proba() turns them into probabilities with a
+    softmax (the 4 probabilities add up to 1) or a sigmoid (each class 0..1 separately).
+    During training the same function is applied inside the loss (CrossEntropyLoss or
+    BCEWithLogitsLoss), which is the numerically stable way to do it.
     """
 
-    def __init__(self, n_classes: int, img_size: int = 128):
+    def __init__(self, n_classes: int, img_size: int = 128, head: str = "softmax"):
         super().__init__()
+        self.head = head
         self.features = nn.Sequential(
             nn.Conv2d(3, 16, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
             nn.Conv2d(16, 32, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
@@ -96,12 +99,30 @@ class SimpleCNN(nn.Module):
         return self.classifier(self.features(x))
 
     def predict_proba(self, x):
-        return torch.sigmoid(self.forward(x))      # sigmoid output head: each class 0..1
+        return to_probs(self.forward(x), self.head)
+
+
+def to_probs(logits, head):
+    if head == "softmax":
+        return torch.softmax(logits, dim=1)        # probabilities over the 4 classes, sum to 1
+    return torch.sigmoid(logits)                   # each class its own 0..1 yes/no probability
+
+
+def make_loss(head):
+    # softmax + cross-entropy for one-label-per-image; sigmoid + binary cross-entropy per class
+    return nn.CrossEntropyLoss() if head == "softmax" else nn.BCEWithLogitsLoss()
+
+
+def compute_loss(loss_fn, logits, labels, head, n_classes):
+    if head == "softmax":
+        return loss_fn(logits, labels)             # target = class number, e.g. 2 (volcano)
+    # sigmoid: one yes/no target per class -> label 2 (volcano) becomes [0, 0, 1, 0]
+    return loss_fn(logits, nn.functional.one_hot(labels, n_classes).float())
 
 
 # ----------------------------------------------------------------------------- 3. train / evaluate
 
-def run_epoch(model, loader, loss_fn, device, n_classes, optimizer=None):
+def run_epoch(model, loader, loss_fn, device, n_classes, head, optimizer=None):
     """One pass over the data. Trains if an optimizer is given, otherwise only evaluates."""
     training = optimizer is not None
     model.train(training)
@@ -109,18 +130,15 @@ def run_epoch(model, loader, loss_fn, device, n_classes, optimizer=None):
     with torch.set_grad_enabled(training):
         for images, labels in loader:
             images, labels = images.to(device), labels.to(device)
-            # Sigmoid head = one yes/no output per class, so the target is one-hot:
-            # label 2 (volcano) -> [0, 0, 1, 0]
-            targets = nn.functional.one_hot(labels, n_classes).float()
             logits = model(images)
-            loss = loss_fn(logits, targets)
+            loss = compute_loss(loss_fn, logits, labels, head, n_classes)
             if training:
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
             total_loss += loss.item() * len(images)
-            probs = torch.sigmoid(logits)
-            y_pred += probs.argmax(dim=1).tolist()  # predicted class = highest sigmoid output
+            probs = to_probs(logits, head)
+            y_pred += probs.argmax(dim=1).tolist()  # predicted class = highest probability
             y_true += labels.tolist()
     macro_f1 = f1_score(y_true, y_pred, average="macro")
     return total_loss / len(loader.dataset), macro_f1, y_true, y_pred
@@ -151,27 +169,29 @@ def main():
     p.add_argument("--img-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default="baseline")
+    p.add_argument("--head", choices=["softmax", "sigmoid"], default="softmax",
+                   help="output activation; use the same for every model you compare")
     a = p.parse_args()
 
     torch.manual_seed(a.seed); np.random.seed(a.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     out = Path("runs") / a.name
     out.mkdir(parents=True, exist_ok=True)
-    print(f"Device: {device}\nData: {a.data}")
+    print(f"Device: {device}\nData: {a.data}\nOutput head: {a.head}   Seed: {a.seed}")
 
     loaders, classes = make_loaders(a.data, a.img_size, a.batch_size)
-    model = SimpleCNN(len(classes), a.img_size).to(device)
+    model = SimpleCNN(len(classes), a.img_size, a.head).to(device)
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters")
 
-    loss_fn = nn.BCEWithLogitsLoss()               # sigmoid + binary cross-entropy, per class
+    loss_fn = make_loss(a.head)
     optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
 
     history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
     best_f1 = -1.0
     for epoch in range(1, a.epochs + 1):
         t0 = time.time()
-        tr_loss, tr_f1, _, _ = run_epoch(model, loaders["train"], loss_fn, device, len(classes), optimizer)
-        va_loss, va_f1, _, _ = run_epoch(model, loaders["val"], loss_fn, device, len(classes))
+        tr_loss, tr_f1, _, _ = run_epoch(model, loaders["train"], loss_fn, device, len(classes), a.head, optimizer)
+        va_loss, va_f1, _, _ = run_epoch(model, loaders["val"], loss_fn, device, len(classes), a.head)
         for k, v in zip(history, [tr_loss, va_loss, tr_f1, va_f1]):
             history[k].append(v)
         mark = ""
@@ -184,10 +204,11 @@ def main():
 
     # Final evaluation on the test set, using the best model (never used for training or choosing)
     model.load_state_dict(torch.load(out / "best_model.pt", map_location=device))
-    _, test_f1, y_true, y_pred = run_epoch(model, loaders["test"], loss_fn, device, len(classes))
+    _, test_f1, y_true, y_pred = run_epoch(model, loaders["test"], loss_fn, device, len(classes), a.head)
     report = classification_report(y_true, y_pred, target_names=classes, digits=3)
     cm = confusion_matrix(y_true, y_pred, labels=list(range(len(classes))))
-    summary = (f"Test macro-F1: {test_f1:.3f}   (best validation macro-F1: {best_f1:.3f})\n\n"
+    summary = (f"Head: {a.head}   Seed: {a.seed}\n"
+               f"Test macro-F1: {test_f1:.3f}   (best validation macro-F1: {best_f1:.3f})\n\n"
                f"{report}\nConfusion matrix (rows = true class, columns = predicted):\n"
                f"classes: {classes}\n{cm}\n")
     print("\n" + summary)

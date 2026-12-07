@@ -3,6 +3,15 @@ Multi-spectral CNN for classifying natural events in satellite images (SQ2)
 ===========================================================================
 Based on train_cnn.py (baseline), modified to combine multiple satellite layers
 (e.g., true + 721 + so2) while keeping the model architecture and training procedure fixed.
+
+Usage
+-----
+    python train_multispectral.py --data-root /content/images --layers true 721     --name B_true_721
+    python train_multispectral.py --data-root /content/images --layers true 721 so2 --name C_true_721_so2
+    add --seed 1 / --seed 2 for repeat runs; --head sigmoid for the old sigmoid output
+
+Prints (and saves in metrics.txt) how many images are missing per layer and split;
+missing images are filled with zeros.
 """
 
 import argparse
@@ -42,6 +51,15 @@ class MultiSpectralDataset(Dataset):
         self.classes = ref_dataset.classes
         self.samples = ref_dataset.samples
         self.targets = ref_dataset.targets
+
+        # Count how many images are missing in each layer (they are filled with zeros below),
+        # overall and per class, so this can be reported.
+        self.missing = {layer: {c: 0 for c in self.classes} for layer in layers}
+        for path_str, label in self.samples:
+            p = Path(path_str)
+            for layer in layers:
+                if not (base_dir / layer / split / p.parent.name / p.name).exists():
+                    self.missing[layer][self.classes[label]] += 1
 
         # Same preprocessing as the baseline
         self.tf = transforms.Compose([
@@ -87,9 +105,25 @@ def make_loaders(base_dir: Path, layers: list[str], img_size: int, batch_size: i
         counts = np.bincount(ds.targets, minlength=len(classes))
         print(f"  {split:5s}: {len(ds):5d} images  " +
               ", ".join(f"{c}={n}" for c, n in zip(classes, counts)))
+    print(missing_report(sets))
     loaders = {split: DataLoader(ds, batch_size=batch_size, shuffle=(split == "train"), num_workers=0)
                for split, ds in sets.items()}
-    return loaders, classes
+    return loaders, classes, missing_report(sets)
+
+
+def missing_report(sets) -> str:
+    """Table of missing (zero-filled) images per layer and split, with a per-class breakdown."""
+    lines = ["Missing images per layer (filled with zeros):"]
+    layers = sets["train"].layers
+    for layer in layers:
+        parts = []
+        for split, ds in sets.items():
+            m = ds.missing[layer]; total = sum(m.values())
+            pct = 100 * total / max(len(ds), 1)
+            detail = ", ".join(f"{c}={n}" for c, n in m.items() if n)
+            parts.append(f"{split} {total} ({pct:.0f}%)" + (f" [{detail}]" if detail else ""))
+        lines.append(f"  {layer:5s}: " + " | ".join(parts))
+    return "\n".join(lines)
 
 
 # ----------------------------------------------------------------------------- 2. model
@@ -98,8 +132,9 @@ class SimpleCNN(nn.Module):
     # CHANGE 5: Added 'in_channels' parameter to __init__.
     # The baseline hardcoded '3' (for RGB). Now this dynamically accepts 6 (2 layers) or 9 (3 layers).
     # All subsequent layers (16, 32, 64 filters and the Linear layers) are 100% identical to the baseline.
-    def __init__(self, in_channels: int, n_classes: int, img_size: int = 128):
+    def __init__(self, in_channels: int, n_classes: int, img_size: int = 128, head: str = "softmax"):
         super().__init__()
+        self.head = head
         self.features = nn.Sequential(
             nn.Conv2d(in_channels, 16, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
             nn.Conv2d(16, 32, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
@@ -116,28 +151,42 @@ class SimpleCNN(nn.Module):
         return self.classifier(self.features(x))
 
     def predict_proba(self, x):
-        return torch.sigmoid(self.forward(x))
+        return to_probs(self.forward(x), self.head)
+
+
+# CHANGE 9: output head can be softmax (default, one class per image) or sigmoid (as before).
+def to_probs(logits, head):
+    return torch.softmax(logits, dim=1) if head == "softmax" else torch.sigmoid(logits)
+
+
+def make_loss(head):
+    return nn.CrossEntropyLoss() if head == "softmax" else nn.BCEWithLogitsLoss()
+
+
+def compute_loss(loss_fn, logits, labels, head, n_classes):
+    if head == "softmax":
+        return loss_fn(logits, labels)
+    return loss_fn(logits, nn.functional.one_hot(labels, n_classes).float())
 
 
 # ----------------------------------------------------------------------------- 3. train / evaluate
-# UNCHANGED COMPARED TO BASELINE
+# Same as the baseline (both now support the softmax/sigmoid head)
 
-def run_epoch(model, loader, loss_fn, device, n_classes, optimizer=None):
+def run_epoch(model, loader, loss_fn, device, n_classes, head, optimizer=None):
     training = optimizer is not None
     model.train(training)
     total_loss, y_true, y_pred = 0.0, [], []
     with torch.set_grad_enabled(training):
         for images, labels in loader:
             images, labels = images.to(device), labels.to(device)
-            targets = nn.functional.one_hot(labels, n_classes).float()
             logits = model(images)
-            loss = loss_fn(logits, targets)
+            loss = compute_loss(loss_fn, logits, labels, head, n_classes)
             if training:
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
             total_loss += loss.item() * len(images)
-            probs = torch.sigmoid(logits)
+            probs = to_probs(logits, head)
             y_pred += probs.argmax(dim=1).tolist()
             y_true += labels.tolist()
     macro_f1 = f1_score(y_true, y_pred, average="macro")
@@ -180,6 +229,8 @@ def main():
     p.add_argument("--img-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default="multispectral_all")
+    p.add_argument("--head", choices=["softmax", "sigmoid"], default="softmax",
+                   help="output activation; use the same for every model you compare")
     a = p.parse_args()
 
     torch.manual_seed(a.seed); np.random.seed(a.seed)
@@ -190,21 +241,22 @@ def main():
     # CHANGE 7: Automatically compute input channels (3 channels per layer)
     # and pass it to SimpleCNN. The remainder of main() is identical to the baseline.
     in_channels = 3 * len(a.layers)
-    print(f"Device: {device}\nData root: {a.data_root}\nLayers: {a.layers} ({in_channels} channels)")
+    print(f"Device: {device}\nData root: {a.data_root}\nLayers: {a.layers} ({in_channels} channels)\n"
+          f"Output head: {a.head}   Seed: {a.seed}")
 
-    loaders, classes = make_loaders(a.data_root, a.layers, a.img_size, a.batch_size)
-    model = SimpleCNN(in_channels, len(classes), a.img_size).to(device)
+    loaders, classes, missing = make_loaders(a.data_root, a.layers, a.img_size, a.batch_size)
+    model = SimpleCNN(in_channels, len(classes), a.img_size, a.head).to(device)
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters")
 
-    loss_fn = nn.BCEWithLogitsLoss()
+    loss_fn = make_loss(a.head)
     optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
 
     history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
     best_f1 = -1.0
     for epoch in range(1, a.epochs + 1):
         t0 = time.time()
-        tr_loss, tr_f1, _, _ = run_epoch(model, loaders["train"], loss_fn, device, len(classes), optimizer)
-        va_loss, va_f1, _, _ = run_epoch(model, loaders["val"], loss_fn, device, len(classes))
+        tr_loss, tr_f1, _, _ = run_epoch(model, loaders["train"], loss_fn, device, len(classes), a.head, optimizer)
+        va_loss, va_f1, _, _ = run_epoch(model, loaders["val"], loss_fn, device, len(classes), a.head)
         for k, v in zip(history, [tr_loss, va_loss, tr_f1, va_f1]):
             history[k].append(v)
 
@@ -217,9 +269,9 @@ def main():
               f"val loss {va_loss:.3f}  F1 {va_f1:.3f}  ({time.time()-t0:.0f}s){marker}")
 
     model.load_state_dict(torch.load(out / "best_model.pt", map_location=device))
-    _, test_f1, y_true, y_pred = run_epoch(model, loaders["test"], loss_fn, device, len(classes))
+    _, test_f1, y_true, y_pred = run_epoch(model, loaders["test"], loss_fn, device, len(classes), a.head)
     report = classification_report(y_true, y_pred, target_names=classes, digits=3)
-    cm = confusion_matrix(y_true, y_pred)
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(classes))))
 
     print(f"\nTest macro-F1: {test_f1:.3f}\n")
     print(report)
@@ -227,7 +279,10 @@ def main():
 
     # CHANGE 8: Automatically save the classification report and confusion matrix to metrics.txt.
     with open(out / "metrics.txt", "w") as f:
-        f.write(f"Layers: {a.layers}\nTest macro-F1: {test_f1:.3f}\n\n{report}\nConfusion matrix:\n{cm}\n")
+        f.write(f"Layers: {a.layers}   Head: {a.head}   Seed: {a.seed}\n"
+                f"Test macro-F1: {test_f1:.3f}   (best validation macro-F1: {best_f1:.3f})\n\n"
+                f"{report}\nConfusion matrix (rows = true, columns = predicted):\n"
+                f"classes: {classes}\n{cm}\n\n{missing}\n")
     save_plots(history, cm, classes, out)
     print(f"\nSaved results to {out}/")
 
