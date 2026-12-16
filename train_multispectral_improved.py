@@ -10,6 +10,14 @@ Usage
     python train_multispectral.py --data-root /content/images --layers true 721 so2 --name C_true_721_so2
     add --seed 1 / --seed 2 for repeat runs; --head sigmoid for the old sigmoid output
 
+Improved version (train_multispectral_improved.py):
+    - Global average pooling (GAP) instead of flatten -> far fewer parameters
+    - --filters sets the number of filters per convolution block
+      (default 16 32 64; "GAP-wide" = 32 64 128)
+
+    python train_multispectral_improved.py --data-root /content/images --layers true 721 --name GAP_true_721
+    python train_multispectral_improved.py --data-root /content/images --layers true 721 --filters 32 64 128 --name GAPwide_true_721
+
 Prints (and saves in metrics.txt) how many images are missing per layer and split;
 missing images are filled with zeros.
 """
@@ -132,24 +140,28 @@ class SimpleCNN(nn.Module):
     # CHANGE 5: Added 'in_channels' parameter to __init__.
     # The baseline hardcoded '3' (for RGB). Now this dynamically accepts 6 (2 layers) or 9 (3 layers).
     # All subsequent layers (16, 32, 64 filters and the Linear layers) are 100% identical to the baseline.
-    def __init__(self, in_channels: int, n_classes: int, img_size: int = 128, head: str = "softmax", use_gap: bool = True):
+    def __init__(self, in_channels: int, n_classes: int, img_size: int = 128, head: str = "softmax",
+                 use_gap: bool = True, filters=(16, 32, 64)):
         super().__init__()
         self.head = head
-        self.features = nn.Sequential(
-            nn.Conv2d(in_channels, 16, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(16, 32, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.Conv2d(32, 64, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-        )
+        # CHANGE 12: the number of filters per block is configurable ("GAP-wide" = 32, 64, 128).
+        # Each block is still conv 3x3 -> ReLU -> max-pool 2x2; with the default (16, 32, 64)
+        # the model is identical to the previous version.
+        blocks, c_in = [], in_channels
+        for c_out in filters:
+            blocks += [nn.Conv2d(c_in, c_out, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2)]
+            c_in = c_out
+        self.features = nn.Sequential(*blocks)
         # CHANGE 10: Adding Global Average Pooling (GAP) layer to reduce the number of parameters in the classifier
         # Instead of  side = img_size // 8, we use:
 
         if use_gap:
             self.pool = nn.Sequential(nn.AdaptiveAvgPool2d((1, 1)), nn.Flatten())
-            fc_in = 64
+            fc_in = filters[-1]                       # one average per feature map of the last block
         else:
-            side = img_size // 8
+            side = img_size // (2 ** len(filters))    # each block halves the image size
             self.pool = nn.Flatten()
-            fc_in = 64 * side * side    
+            fc_in = filters[-1] * side * side
 
 
         self.classifier = nn.Sequential(
@@ -239,6 +251,8 @@ def main():
     p.add_argument("--img-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--name", default="multispectral_all")
+    p.add_argument("--filters", type=int, nargs="+", default=[16, 32, 64],
+                   help="filters per convolution block, e.g. 32 64 128 for GAP-wide")
     p.add_argument("--head", choices=["softmax", "sigmoid"], default="softmax",
                    help="output activation; use the same for every model you compare")
     a = p.parse_args()
@@ -253,10 +267,11 @@ def main():
     # and pass it to SimpleCNN. The remainder of main() is identical to the baseline.
     in_channels = 3 * len(a.layers)
     print(f"Device: {device}\nData root: {a.data_root}\nLayers: {a.layers} ({in_channels} channels)\n"
-          f"Output head: {a.head}   Seed: {a.seed}")
+          f"Output head: {a.head}   Seed: {a.seed}   Filters: {a.filters}   Epochs: {a.epochs}")
 
     loaders, classes, missing = make_loaders(a.data_root, a.layers, a.img_size, a.batch_size)
-    model = SimpleCNN(in_channels, len(classes), a.img_size, a.head).to(device)
+    model = SimpleCNN(in_channels, len(classes), a.img_size, a.head, use_gap=use_gap,
+                      filters=a.filters).to(device)
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters")
 
     loss_fn = make_loss(a.head)
@@ -290,7 +305,8 @@ def main():
 
     # CHANGE 8: Automatically save the classification report and confusion matrix to metrics.txt.
     with open(out / "metrics.txt", "w") as f:
-        f.write(f"Layers: {a.layers}   Head: {a.head}   Seed: {a.seed}\n"
+        f.write(f"Layers: {a.layers}   Head: {a.head}   Seed: {a.seed}   "
+                f"Filters: {a.filters}   Epochs: {a.epochs}   GAP: {use_gap}\n"
                 f"Test macro-F1: {test_f1:.3f}   (best validation macro-F1: {best_f1:.3f})\n\n"
                 f"{report}\nConfusion matrix (rows = true, columns = predicted):\n"
                 f"classes: {classes}\n{cm}\n\n{missing}\n")
