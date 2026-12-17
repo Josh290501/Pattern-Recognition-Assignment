@@ -17,6 +17,10 @@ Improved version (train_multispectral_improved.py):
 
     python train_multispectral_improved.py --data-root /content/images --layers true 721 --name GAP_true_721
     python train_multispectral_improved.py --data-root /content/images --layers true 721 --filters 32 64 128 --name GAPwide_true_721
+    - --batchnorm adds batch normalisation after each convolution
+    - --lr-schedule cosine | plateau lowers the learning rate during training
+    python train_multispectral_improved.py --data-root /content/images --layers true 721 --filters 32 64 128 \
+        --epochs 40 --batchnorm --lr-schedule cosine --name GAPwide_bn_cos_true_721
 
 Prints (and saves in metrics.txt) how many images are missing per layer and split;
 missing images are filled with zeros.
@@ -141,7 +145,7 @@ class SimpleCNN(nn.Module):
     # The baseline hardcoded '3' (for RGB). Now this dynamically accepts 6 (2 layers) or 9 (3 layers).
     # All subsequent layers (16, 32, 64 filters and the Linear layers) are 100% identical to the baseline.
     def __init__(self, in_channels: int, n_classes: int, img_size: int = 128, head: str = "softmax",
-                 use_gap: bool = True, filters=(16, 32, 64)):
+                 use_gap: bool = True, filters=(16, 32, 64), batchnorm: bool = False):
         super().__init__()
         self.head = head
         # CHANGE 12: the number of filters per block is configurable ("GAP-wide" = 32, 64, 128).
@@ -149,7 +153,12 @@ class SimpleCNN(nn.Module):
         # the model is identical to the previous version.
         blocks, c_in = [], in_channels
         for c_out in filters:
-            blocks += [nn.Conv2d(c_in, c_out, kernel_size=3, padding=1), nn.ReLU(), nn.MaxPool2d(2)]
+            blocks.append(nn.Conv2d(c_in, c_out, kernel_size=3, padding=1))
+            if batchnorm:
+                # CHANGE 13: batch normalisation between convolution and ReLU (conv -> BN -> ReLU -> pool).
+                # Normalises each filter's output per batch, which makes training faster and more stable.
+                blocks.append(nn.BatchNorm2d(c_out))
+            blocks += [nn.ReLU(), nn.MaxPool2d(2)]
             c_in = c_out
         self.features = nn.Sequential(*blocks)
         # CHANGE 10: Adding Global Average Pooling (GAP) layer to reduce the number of parameters in the classifier
@@ -253,6 +262,11 @@ def main():
     p.add_argument("--name", default="multispectral_all")
     p.add_argument("--filters", type=int, nargs="+", default=[16, 32, 64],
                    help="filters per convolution block, e.g. 32 64 128 for GAP-wide")
+    p.add_argument("--batchnorm", action="store_true",
+                   help="add batch normalisation after each convolution")
+    p.add_argument("--lr-schedule", choices=["none", "cosine", "plateau"], default="none",
+                   help="cosine: smoothly lower the learning rate to ~0 over all epochs; "
+                        "plateau: halve it when validation loss has not improved for 3 epochs")
     p.add_argument("--head", choices=["softmax", "sigmoid"], default="softmax",
                    help="output activation; use the same for every model you compare")
     a = p.parse_args()
@@ -267,15 +281,24 @@ def main():
     # and pass it to SimpleCNN. The remainder of main() is identical to the baseline.
     in_channels = 3 * len(a.layers)
     print(f"Device: {device}\nData root: {a.data_root}\nLayers: {a.layers} ({in_channels} channels)\n"
-          f"Output head: {a.head}   Seed: {a.seed}   Filters: {a.filters}   Epochs: {a.epochs}")
+          f"Output head: {a.head}   Seed: {a.seed}   Filters: {a.filters}   Epochs: {a.epochs}\n"
+          f"Batch norm: {a.batchnorm}   LR: {a.lr}   LR schedule: {a.lr_schedule}")
 
     loaders, classes, missing = make_loaders(a.data_root, a.layers, a.img_size, a.batch_size)
     model = SimpleCNN(in_channels, len(classes), a.img_size, a.head, use_gap=use_gap,
-                      filters=a.filters).to(device)
+                      filters=a.filters, batchnorm=a.batchnorm).to(device)
     print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters")
 
     loss_fn = make_loss(a.head)
     optimizer = torch.optim.Adam(model.parameters(), lr=a.lr)
+
+    # CHANGE 14: optional learning-rate schedule (dynamic learning rate), updated once per epoch.
+    if a.lr_schedule == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=a.epochs)
+    elif a.lr_schedule == "plateau":
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3)
+    else:
+        scheduler = None
 
     history = {"train_loss": [], "val_loss": [], "train_f1": [], "val_f1": []}
     best_f1 = -1.0
@@ -285,6 +308,12 @@ def main():
         va_loss, va_f1, _, _ = run_epoch(model, loaders["val"], loss_fn, device, len(classes), a.head)
         for k, v in zip(history, [tr_loss, va_loss, tr_f1, va_f1]):
             history[k].append(v)
+        lr_now = optimizer.param_groups[0]["lr"]           # learning rate used in this epoch
+        if scheduler is not None:
+            if a.lr_schedule == "plateau":
+                scheduler.step(va_loss)                    # reacts to validation loss
+            else:
+                scheduler.step()
 
         marker = ""
         if va_f1 > best_f1:
@@ -292,7 +321,7 @@ def main():
             torch.save(model.state_dict(), out / "best_model.pt")
             marker = "  <- best so far, saved"
         print(f"Epoch {epoch:2d}/{a.epochs}  train loss {tr_loss:.3f}  F1 {tr_f1:.3f} | "
-              f"val loss {va_loss:.3f}  F1 {va_f1:.3f}  ({time.time()-t0:.0f}s){marker}")
+              f"val loss {va_loss:.3f}  F1 {va_f1:.3f}  lr {lr_now:.1e}  ({time.time()-t0:.0f}s){marker}")
 
     model.load_state_dict(torch.load(out / "best_model.pt", map_location=device))
     _, test_f1, y_true, y_pred = run_epoch(model, loaders["test"], loss_fn, device, len(classes), a.head)
@@ -306,7 +335,8 @@ def main():
     # CHANGE 8: Automatically save the classification report and confusion matrix to metrics.txt.
     with open(out / "metrics.txt", "w") as f:
         f.write(f"Layers: {a.layers}   Head: {a.head}   Seed: {a.seed}   "
-                f"Filters: {a.filters}   Epochs: {a.epochs}   GAP: {use_gap}\n"
+                f"Filters: {a.filters}   Epochs: {a.epochs}   GAP: {use_gap}   "
+                f"Batch norm: {a.batchnorm}   LR: {a.lr}   LR schedule: {a.lr_schedule}\n"
                 f"Test macro-F1: {test_f1:.3f}   (best validation macro-F1: {best_f1:.3f})\n\n"
                 f"{report}\nConfusion matrix (rows = true, columns = predicted):\n"
                 f"classes: {classes}\n{cm}\n\n{missing}\n")
